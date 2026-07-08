@@ -1789,6 +1789,273 @@ def write_csv(path: Path, records: list[Record]) -> None:
             writer.writerow({field: row.get(field, "") for field in fields})
 
 
+def _row_to_record(row: dict[str, str]) -> Record:
+    def to_int(value: str) -> int | None:
+        try:
+            return int(float(value)) if str(value).strip() else None
+        except (TypeError, ValueError):
+            return None
+
+    def to_bool(value: str) -> bool:
+        return str(value).strip().lower() in {"1", "true", "yes", "y"}
+
+    record = Record(
+        kind=clean_text(row.get("kind")) or "paper",
+        source=clean_text(row.get("source")) or "Local PDF",
+        title=clean_text(row.get("title")) or "Local PDF",
+        year=to_int(row.get("year", "")),
+        date=clean_text(row.get("date")),
+        authors=clean_text(row.get("authors")),
+        venue=clean_text(row.get("venue")),
+        doi=clean_text(row.get("doi")),
+        pmid=clean_text(row.get("pmid")),
+        pmcid=clean_text(row.get("pmcid")),
+        patent_number=clean_text(row.get("patent_number")),
+        url=clean_text(row.get("url")),
+        pdf_url=clean_text(row.get("pdf_url")),
+        citations=to_int(row.get("citations", "")) or 0,
+        is_open_access=to_bool(row.get("is_open_access", "")),
+        downloaded_file=clean_text(row.get("downloaded_file")),
+        download_status=clean_text(row.get("download_status")) or "exists",
+        notes=clean_text(row.get("notes")),
+    )
+    try:
+        record.score = float(row.get("score", "") or 0)
+    except (TypeError, ValueError):
+        record.score = 0.0
+    return record
+
+
+PDF_READ_MAX_PAGES = 8
+PDF_READ_MAX_CHARS = 14000
+
+
+def _clean_pdf_text(text: str) -> str:
+    text = text.replace("\x00", " ")
+    text = re.sub(r"(?<=[a-z])-\s+(?=[a-z])", "", text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r" *\n *", "\n", text)
+    return text.strip()
+
+
+def extract_pdf_text(pdf_path: Path, max_pages: int = PDF_READ_MAX_PAGES) -> tuple[str, int]:
+    try:
+        from pypdf import PdfReader  # type: ignore
+    except Exception as exc:
+        return f"[PDF text extraction unavailable: install pypdf. {type(exc).__name__}: {exc}]", 0
+
+    pieces: list[str] = []
+    pages_read = 0
+    try:
+        reader = PdfReader(str(pdf_path))
+        for page in reader.pages[:max_pages]:
+            pages_read += 1
+            try:
+                pieces.append(page.extract_text() or "")
+            except Exception:
+                continue
+            if sum(len(part) for part in pieces) >= PDF_READ_MAX_CHARS:
+                break
+    except Exception as exc:
+        return f"[PDF text extraction failed: {type(exc).__name__}: {exc}]", pages_read
+    return _clean_pdf_text("\n".join(pieces))[:PDF_READ_MAX_CHARS], pages_read
+
+
+def _section_snippet(text: str, headings: tuple[str, ...], limit: int = 1200) -> str:
+    if not text:
+        return ""
+    heading_pat = "|".join(re.escape(h) for h in headings)
+    next_pat = (
+        r"abstract|keywords?|introduction|background|materials?\s+and\s+methods?|methods?|"
+        r"results?|discussion|conclusions?|references|摘要|关键词|引言|背景|方法|结果|讨论|结论|参考文献"
+    )
+    match = re.search(
+        rf"(?is)(?:^|\n)\s*(?:\d+\.?\s*)?(?:{heading_pat})\s*[:.\n ]+(.*?)(?=\n\s*(?:\d+\.?\s*)?(?:{next_pat})\s*[:.\n ]+|\Z)",
+        text,
+    )
+    if not match:
+        return ""
+    snippet = clean_text(match.group(1))
+    return snippet[:limit].rstrip()
+
+
+def _first_meaningful_snippet(text: str, limit: int = 1400) -> str:
+    lines = [clean_text(line) for line in text.splitlines()]
+    lines = [
+        line for line in lines
+        if len(line) >= 40
+        and not re.fullmatch(r"[\d\s|.,;:()/\\-]+", line)
+        and "copyright" not in line.lower()
+        and "creative commons" not in line.lower()
+    ]
+    return clean_text(" ".join(lines[:8]))[:limit].rstrip()
+
+
+def _pdf_tags(text: str) -> list[str]:
+    lower = text.lower()
+    rules = [
+        ("review/meta-analysis", ("systematic review", "meta-analysis", "scoping review", "narrative review")),
+        ("segmentation", ("segmentation", "segment", "mask", "dice coefficient")),
+        ("classification/diagnosis", ("classification", "diagnosis", "diagnostic", "benign", "malignant")),
+        ("lymph-node/metastasis", ("lymph node", "metastasis", "clnm", "lnm")),
+        ("radiomics", ("radiomics", "radiomic")),
+        ("deep learning", ("deep learning", "cnn", "transformer", "vision transformer", "yolo")),
+        ("multimodal/video/CEUS", ("multimodal", "video", "cine", "contrast-enhanced", "ceus", "doppler", "elastography")),
+        ("external validation", ("external validation", "multicenter", "multi-center", "prospective")),
+    ]
+    tags = [label for label, needles in rules if any(needle in lower for needle in needles)]
+    return tags or ["PDF text"]
+
+
+def build_pdf_reading_summary(pdf_path: Path) -> tuple[str, str]:
+    text, pages_read = extract_pdf_text(pdf_path)
+    if not text:
+        return "", "PDF local reader: no extractable text found."
+    if text.startswith("[PDF text extraction"):
+        return "", text
+
+    abstract = _section_snippet(text, ("abstract", "摘要"), limit=1800)
+    intro = _section_snippet(text, ("introduction", "background", "引言", "背景"), limit=1200)
+    methods = _section_snippet(
+        text,
+        ("materials and methods", "material and methods", "methods", "methodology", "方法"),
+        limit=1000,
+    )
+    conclusion = _section_snippet(
+        text,
+        ("conclusion", "conclusions", "discussion", "结论", "讨论"),
+        limit=1000,
+    )
+    if not abstract:
+        abstract = _first_meaningful_snippet(text, limit=1800)
+
+    tags = ", ".join(_pdf_tags(text))
+    parts = [
+        "【PDF本地阅读】",
+        f"文件: {pdf_path.name}",
+        f"读取: 前 {pages_read} 页，约 {len(text)} 字符",
+        f"标签: {tags}",
+        "",
+        "【这篇讲什么】",
+        abstract or "未能从 PDF 中抽取出可读正文。",
+    ]
+    if methods:
+        parts.extend(["", "【方法/模型线索】", methods])
+    if conclusion:
+        parts.extend(["", "【结论/讨论线索】", conclusion])
+
+    notes = f"PDF local reader extracted first {pages_read} pages; tags: {tags}."
+    return "\n".join(parts), notes
+
+
+def load_pdf_records(pdf_dir: Path, metadata_path: Path | None = None) -> list[Record]:
+    if not pdf_dir.exists():
+        return []
+
+    cache_path = metadata_path.with_name("pdf_read_cache.json") if metadata_path else pdf_dir.parent / "pdf_read_cache.json"
+    try:
+        pdf_cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+        if not isinstance(pdf_cache, dict):
+            pdf_cache = {}
+    except Exception:
+        pdf_cache = {}
+    cache_dirty = False
+
+    def cached_pdf_summary(pdf: Path) -> tuple[str, str]:
+        nonlocal cache_dirty
+        try:
+            stat = pdf.stat()
+            resolved = str(pdf.resolve())
+        except OSError:
+            return "", "PDF local reader: file disappeared before reading."
+        cache_key = resolved.lower()
+        cached = pdf_cache.get(cache_key)
+        if (
+            isinstance(cached, dict)
+            and cached.get("mtime") == stat.st_mtime
+            and cached.get("size") == stat.st_size
+        ):
+            return str(cached.get("abstract") or ""), clean_text(cached.get("notes"))
+        abstract, notes = build_pdf_reading_summary(pdf)
+        pdf_cache[cache_key] = {
+            "path": resolved,
+            "mtime": stat.st_mtime,
+            "size": stat.st_size,
+            "abstract": abstract,
+            "notes": notes,
+        }
+        cache_dirty = True
+        return abstract, notes
+
+    metadata_by_path: dict[str, Record] = {}
+    metadata_by_name: dict[str, Record] = {}
+    if metadata_path and metadata_path.exists():
+        try:
+            with metadata_path.open("r", newline="", encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    record = _row_to_record(row)
+                    if not record.downloaded_file:
+                        continue
+                    path = Path(record.downloaded_file)
+                    metadata_by_name[path.name.lower()] = record
+                    try:
+                        metadata_by_path[str(path.resolve()).lower()] = record
+                    except OSError:
+                        pass
+        except Exception:
+            metadata_by_path = {}
+            metadata_by_name = {}
+
+    records: list[Record] = []
+    seen: set[str] = set()
+    for pdf in sorted(pdf_dir.glob("*.pdf"), key=lambda item: item.name.lower()):
+        try:
+            if pdf.stat().st_size <= 1024:
+                continue
+            resolved_key = str(pdf.resolve()).lower()
+        except OSError:
+            continue
+        if resolved_key in seen:
+            continue
+        seen.add(resolved_key)
+
+        record = metadata_by_path.get(resolved_key) or metadata_by_name.get(pdf.name.lower())
+        if record:
+            record.downloaded_file = str(pdf)
+            record.download_status = "exists"
+            if not record.abstract:
+                record.abstract, pdf_notes = cached_pdf_summary(pdf)
+                if pdf_notes:
+                    record.notes = f"{record.notes}; {pdf_notes}".strip("; ")
+            records.append(record)
+            continue
+
+        title = re.sub(r"^\d{4}[_\s-]+", "", pdf.stem)
+        pdf_summary, pdf_notes = cached_pdf_summary(pdf)
+        records.append(
+            Record(
+                kind="paper",
+                source="Local PDF",
+                title=title or pdf.stem,
+                year=year_from_date(pdf.name),
+                url=str(pdf),
+                pdf_url=str(pdf),
+                is_open_access=True,
+                downloaded_file=str(pdf),
+                download_status="exists",
+                abstract=pdf_summary,
+                notes=pdf_notes or "Loaded from local PDF folder without metadata.",
+            )
+        )
+    if cache_dirty:
+        try:
+            cache_path.write_text(json.dumps(pdf_cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return records
+
+
 def write_markdown(path: Path, records: list[Record], query: str, original_query: str = "") -> None:
     lines = [
         f"# Ranked Research Results",
@@ -2785,6 +3052,42 @@ def run_gui() -> None:
     root.bind("<Right>", go_next)
     root.bind("<Control-d>", delete_current)
 
+    def merge_downloaded_records(first: list[Record], second: list[Record]) -> list[Record]:
+        merged: list[Record] = []
+        seen: set[str] = set()
+        for record in first + second:
+            key = ""
+            if record.downloaded_file:
+                try:
+                    key = str(Path(record.downloaded_file).resolve()).lower()
+                except OSError:
+                    key = record.downloaded_file.lower()
+            key = key or record.doi.lower() or normalize_title(record.title)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append(record)
+        return merged
+
+    def load_existing_pdfs_for_analysis(args: argparse.Namespace | None = None, *, select_tab: bool = False) -> list[Record]:
+        out_dir = Path(args.out) if args else Path(out_var.get().strip() or "research/downloads")
+        pdf_dir = out_dir / "pdfs"
+        records = load_pdf_records(pdf_dir, out_dir / "metadata.csv")
+        state["all_records"] = records
+        state["records"] = records
+        state["index"] = 0
+        state["args"] = args
+        state["pdf_dir"] = pdf_dir
+        state["out_dir"] = out_dir
+        state["query"] = args.query if args else ""
+        render_current()
+        if records:
+            status_var.set(f"已从 PDF 目录加载 {len(records)} 篇")
+            log_queue.put(f"[local] loaded {len(records)} PDFs from {pdf_dir}")
+            if select_tab:
+                nb.select(analysis_tab)
+        return records
+
     def worker(args: argparse.Namespace) -> None:
         old_stdout = sys.stdout
         writer = GuiWriter(log_queue)
@@ -2795,11 +3098,15 @@ def run_gui() -> None:
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             pdf_dir.mkdir(parents=True, exist_ok=True)
+            existing_records = load_pdf_records(pdf_dir, out_dir / "metadata.csv")
+            if existing_records:
+                log_queue.put(f"[local] using {len(existing_records)} existing PDFs from {pdf_dir}")
             ranked = collect_records(args)
             # 只保留有下载入口的，再切 top N —— 保证选出的 N 篇都能尝试下载
             selected = ranked[: max(0, args.top)] if args.top else ranked
             downloadable = [rec for rec in selected if has_download_hook(rec)]
-            records, failed_downloads = verify_downloadable_records(ranked, args, pdf_dir)
+            new_records, failed_downloads = verify_downloadable_records(ranked, args, pdf_dir)
+            records = merge_downloaded_records(existing_records, new_records)
             write_csv(out_dir / "metadata.csv", records)
             write_markdown(out_dir / "ranked_results.md", records, args.query, getattr(args, "original_query", ""))
             write_raw_json(out_dir / "raw_results.json", records)
@@ -2871,7 +3178,9 @@ def run_gui() -> None:
         log_txt.configure(state="normal")
         log_txt.delete("1.0", "end")
         log_txt.configure(state="disabled")
-        nb.select(log_tab)
+        existing_records = load_existing_pdfs_for_analysis(args, select_tab=True)
+        if not existing_records:
+            nb.select(log_tab)
         log_queue.put(f"[start] prompt = {query[:120]}")
         for line in format_processed_queries(args):
             log_queue.put(line)
@@ -2881,7 +3190,7 @@ def run_gui() -> None:
 
     start_btn.configure(command=start)
     poll_logs()
-    render_current()
+    load_existing_pdfs_for_analysis(select_tab=False)
     root.mainloop()
 
 
