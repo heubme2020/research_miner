@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -38,6 +39,11 @@ BROWSER_UA = (
 )
 CURRENT_YEAR = datetime.now().year
 API_TIMEOUT = 15
+ARXIV_TIMEOUT = 60
+ARXIV_RETRIES = 7
+ARXIV_BACKOFF = 3.0
+SEMANTIC_SCHOLAR_RETRIES = 7
+SEMANTIC_SCHOLAR_BACKOFF = 3.0
 MAX_LINKED_FOLLOWS = 6
 MAX_TOTAL_ATTEMPTS = 12
 
@@ -149,6 +155,16 @@ class Record:
     download_status: str = ""
     notes: str = ""
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class SearchQueryPlan:
+    prompt: str
+    query: str
+    patent_query: str
+    europe_pmc_query: str
+    terms: list[str]
+    optimized: bool = True
 
 
 def http_request(
@@ -343,6 +359,209 @@ def _extract_query_terms(query: str) -> list[str]:
     return unigrams + bigrams
 
 
+_QUERY_CONCEPTS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("甲状腺", "thyroid"), ("thyroid",)),
+    (("甲状腺结节", "thyroid nodule", "thyroid nodules"), ("thyroid nodule",)),
+    (("甲状腺癌", "甲状腺恶性", "thyroid cancer", "thyroid carcinoma"), ("thyroid cancer", "thyroid carcinoma")),
+    (("乳头状甲状腺癌", "ptc", "papillary thyroid"), ("papillary thyroid carcinoma", "PTC")),
+    (("超声", "超声图像", "超声影像", "ultrasound", "ultrasonography", "sonography"), ("ultrasound", "ultrasonography")),
+    (("人工智能", "ai", "artificial intelligence"), ("artificial intelligence",)),
+    (("深度学习", "deep learning"), ("deep learning",)),
+    (("机器学习", "machine learning"), ("machine learning",)),
+    (("cnn", "卷积神经网络", "convolutional neural"), ("convolutional neural network", "CNN")),
+    (("cad", "计算机辅助", "computer-aided", "computer aided"), ("computer-aided diagnosis", "CAD")),
+    (("影像组学", "radiomics"), ("radiomics",)),
+    (("诊断", "diagnosis", "diagnostic"), ("diagnosis",)),
+    (("检测", "探测", "detection", "detect"), ("detection",)),
+    (("分类", "classification", "classify"), ("classification",)),
+    (("分割", "segmentation", "segment"), ("segmentation",)),
+    (("良恶性", "benign malignant", "malignancy"), ("benign", "malignant", "malignancy")),
+    (("ti-rads", "tirads"), ("TI-RADS",)),
+    (("淋巴结转移", "lymph node metastasis", "clnm"), ("lymph node metastasis", "CLNM")),
+    (("风险分层", "risk stratification"), ("risk stratification",)),
+    (("yolo",), ("YOLO",)),
+    (("transformer", "vit"), ("transformer", "vision transformer")),
+    (("sam", "segment anything"), ("Segment Anything", "SAM")),
+    (("foundation model", "基础模型", "大模型"), ("foundation model",)),
+    (("multimodal", "多模态", "multi-modal"), ("multimodal",)),
+    (("elastography", "弹性成像"), ("elastography",)),
+    (("doppler", "多普勒"), ("Doppler",)),
+]
+
+_SEARCH_FILLER_WORDS = {
+    "paper", "papers", "article", "articles", "literature", "research", "study", "studies",
+    "review", "latest", "recent", "find", "search", "about", "related", "better", "best",
+    "论文", "文献", "研究", "最新", "相关", "搜索", "检索", "综述",
+}
+
+
+def _contains_chinese(text: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+
+
+def _add_unique(items: list[str], value: str, seen: set[str]) -> None:
+    value = clean_text(value)
+    key = value.lower()
+    if value and key not in seen:
+        seen.add(key)
+        items.append(value)
+
+
+def _quoted_phrases(text: str) -> list[str]:
+    phrases = re.findall(r'"([^"]{2,80})"|“([^”]{2,80})”|‘([^’]{2,80})’', text or "")
+    return [clean_text(next(part for part in group if part)) for group in phrases]
+
+
+def _free_prompt_terms(prompt: str, seen: set[str], max_terms: int = 5) -> list[str]:
+    terms: list[str] = []
+    for phrase in _quoted_phrases(prompt):
+        if len(phrase) <= 80:
+            _add_unique(terms, phrase, seen)
+    for term in _extract_query_terms(prompt):
+        if len(terms) >= max_terms:
+            break
+        if " " in term:
+            continue
+        if term in _SEARCH_FILLER_WORDS or term.lower() in _SEARCH_FILLER_WORDS:
+            continue
+        if any(term.lower() in alias for aliases, _ in _QUERY_CONCEPTS for alias in aliases):
+            continue
+        _add_unique(terms, term, seen)
+    return terms
+
+
+def _boolean_group(terms: tuple[str, ...]) -> str:
+    quoted = [f'"{term}"' if " " in term else term for term in terms]
+    return "(" + " OR ".join(quoted) + ")"
+
+
+def optimize_search_queries(prompt: str, *, optimize: bool = True) -> SearchQueryPlan:
+    original = clean_text(prompt) or DEFAULT_QUERY
+    if not optimize:
+        return SearchQueryPlan(
+            prompt=original,
+            query=original,
+            patent_query=original or DEFAULT_PATENT_QUERY,
+            europe_pmc_query=original or DEFAULT_EPMC_QUERY,
+            terms=_extract_query_terms(original),
+            optimized=False,
+        )
+
+    prompt_l = original.lower()
+    terms: list[str] = []
+    seen: set[str] = set()
+    boolean_groups: list[tuple[str, ...]] = []
+
+    for aliases, expanded in _QUERY_CONCEPTS:
+        if any(alias.lower() in prompt_l for alias in aliases):
+            boolean_groups.append(expanded)
+            for term in expanded:
+                _add_unique(terms, term, seen)
+
+    has_thyroid = any(token in prompt_l for token in ("甲状腺", "thyroid"))
+    has_nodule = any(token in prompt_l for token in ("结节", "nodule", "nodules"))
+    if has_thyroid and has_nodule and "thyroid nodule" not in seen:
+        expanded = ("thyroid nodule",)
+        boolean_groups.append(expanded)
+        for term in expanded:
+            _add_unique(terms, term, seen)
+
+    if (
+        has_thyroid
+        and any(word in prompt_l for word in ("癌", "恶性", "cancer", "carcinoma", "malign"))
+        and "thyroid cancer" not in seen
+    ):
+        expanded = ("thyroid cancer", "thyroid carcinoma")
+        boolean_groups.append(expanded)
+        for term in expanded:
+            _add_unique(terms, term, seen)
+
+    free_terms = _free_prompt_terms(original, seen)
+    if not terms and free_terms:
+        terms.extend(free_terms)
+    elif free_terms:
+        terms.extend(free_terms[:3])
+
+    if not terms:
+        terms = _extract_query_terms(original)[:8] or _extract_query_terms(DEFAULT_QUERY)[:8]
+
+    if {"thyroid nodule", "thyroid cancer", "thyroid carcinoma"} & {term.lower() for term in terms}:
+        terms = [term for term in terms if term.lower() != "thyroid"]
+        boolean_groups = [group for group in boolean_groups if tuple(term.lower() for term in group) != ("thyroid",)]
+
+    # Broad metadata APIs work best with a concise bag of concepts, while
+    # Europe PMC benefits from explicit OR groups for biomedical synonyms.
+    query = " ".join(f'"{term}"' if " " in term and term.upper() != term else term for term in terms[:12])
+    patent_terms = [term for term in terms if term.lower() not in {"diagnosis", "classification"}]
+    patent_query = " ".join(patent_terms[:10]) or DEFAULT_PATENT_QUERY
+    if boolean_groups:
+        epmc_parts = [_boolean_group(group) for group in boolean_groups[:8]]
+        if free_terms:
+            epmc_parts.extend(f'"{term}"' if " " in term else term for term in free_terms[:3])
+        europe_pmc_query = " AND ".join(epmc_parts)
+    else:
+        europe_pmc_query = query or DEFAULT_EPMC_QUERY
+
+    return SearchQueryPlan(
+        prompt=original,
+        query=query or original,
+        patent_query=patent_query,
+        europe_pmc_query=europe_pmc_query,
+        terms=terms,
+        optimized=(query or patent_query or europe_pmc_query) != original,
+    )
+
+
+def apply_query_optimization(args: argparse.Namespace, *, verbose: bool = True) -> SearchQueryPlan:
+    optimize = not getattr(args, "no_query_optimization", False)
+    user_query = getattr(args, "query", "") or DEFAULT_QUERY
+    plan = optimize_search_queries(user_query, optimize=optimize)
+    args.original_query = plan.prompt
+    args.query = plan.query
+    if not getattr(args, "patent_query", "") or getattr(args, "patent_query", "") == DEFAULT_PATENT_QUERY:
+        args.patent_query = plan.patent_query
+    if not getattr(args, "europe_pmc_query", "") or getattr(args, "europe_pmc_query", "") == DEFAULT_EPMC_QUERY:
+        args.europe_pmc_query = plan.europe_pmc_query
+    args.query_plan = plan
+    if not verbose:
+        return plan
+    if plan.optimized:
+        print(f"[query] prompt: {plan.prompt}", flush=True)
+        print(f"[query] optimized paper query: {args.query}", flush=True)
+        print(f"[query] optimized Europe PMC query: {args.europe_pmc_query}", flush=True)
+        print(f"[query] optimized patent query: {args.patent_query}", flush=True)
+        print(f"[query] extracted terms: {', '.join(plan.terms[:30])}", flush=True)
+    else:
+        print(f"[query] optimization disabled; using query: {args.query}", flush=True)
+    return plan
+
+
+def format_processed_queries(args: argparse.Namespace) -> list[str]:
+    plan = getattr(args, "query_plan", None)
+    terms = getattr(plan, "terms", []) if plan else _extract_query_terms(getattr(args, "query", ""))
+    return [
+        "[query] processed search content:",
+        f"[query]   prompt   = {getattr(args, 'original_query', '') or getattr(args, 'query', '')}",
+        f"[query]   papers   = {getattr(args, 'query', '')}",
+        f"[query]   EuropePMC= {getattr(args, 'europe_pmc_query', '')}",
+        f"[query]   patents  = {getattr(args, 'patent_query', '')}",
+        f"[query]   terms    = {', '.join(terms[:30])}",
+    ]
+
+
+def write_processed_queries(path: Path, args: argparse.Namespace) -> None:
+    lines = [
+        "# Processed Search Queries",
+        "",
+        f"Generated: {datetime.now().isoformat(timespec='seconds')}",
+        "",
+    ]
+    for line in format_processed_queries(args):
+        lines.append(line.replace("[query] ", "- "))
+    path = writable_output_path(path)
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
 def score_breakdown(record: Record, query: str) -> list[tuple[str, str, float]]:
     """Pure decomposition of the score. Returns (category, detail, delta) items whose sum equals score_record().
 
@@ -498,7 +717,27 @@ def search_semantic_scholar(query: str, limit: int, from_year: int | None) -> li
     url = "https://api.semanticscholar.org/graph/v1/paper/search?" + urllib.parse.urlencode(
         params
     )
-    data = get_json(url)
+    data: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    for attempt in range(1, SEMANTIC_SCHOLAR_RETRIES + 1):
+        try:
+            data = get_json(url, timeout=API_TIMEOUT)
+            break
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code not in {429, 500, 502, 503, 504}:
+                raise
+        except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+            last_error = exc
+        print(
+            f"[retry] Semantic Scholar attempt {attempt}/{SEMANTIC_SCHOLAR_RETRIES} failed; retrying",
+            flush=True,
+        )
+        time.sleep(SEMANTIC_SCHOLAR_BACKOFF * attempt)
+    if data is None:
+        if last_error:
+            raise last_error
+        raise RuntimeError("Semantic Scholar request failed without an error")
 
     records = []
     for item in data.get("data", []):
@@ -531,14 +770,6 @@ def search_semantic_scholar(query: str, limit: int, from_year: int | None) -> li
 
 
 def search_google_scholar(query: str, limit: int, from_year: int | None) -> list[Record]:
-    params = {
-        "q": query,
-        "hl": "en",
-        "num": str(min(max(limit, 1), 10)),
-    }
-    if from_year:
-        params["as_ylo"] = str(from_year)
-    url = "https://scholar.google.com/scholar?" + urllib.parse.urlencode(params)
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -546,62 +777,87 @@ def search_google_scholar(query: str, limit: int, from_year: int | None) -> list
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=8) as response:
-        page = response.read().decode("utf-8", "replace")
 
-    lower = page.lower()
-    if "sorry/index" in lower or "unusual traffic" in lower or "captcha" in lower:
-        raise RuntimeError("Google Scholar blocked the lightweight request")
-
-    records = []
+    records: list[Record] = []
     seen_titles = set()
-    blocks = re.findall(r'<div class="gs_ri">(.*?)</div>\s*</div>', page, flags=re.S)
-    if not blocks:
-        blocks = re.findall(r'<h3 class="gs_rt".*?</h3>.*?(?=<h3 class="gs_rt"|</body>)', page, flags=re.S)
+    per_page = 10
+    max_pages = max(1, math.ceil(max(limit, 1) / per_page))
 
-    for block in blocks[:limit]:
-        title_match = re.search(r'<h3 class="gs_rt".*?>(.*?)</h3>', block, flags=re.S)
-        if not title_match:
-            continue
-        title_html = title_match.group(1)
-        title = clean_text(re.sub(r"<.*?>", " ", html.unescape(title_html)))
-        title = re.sub(r"^\[[^\]]+\]\s*", "", title)
-        if not title or normalize_title(title) in seen_titles:
-            continue
-        seen_titles.add(normalize_title(title))
+    for page_index in range(max_pages):
+        if len(records) >= limit:
+            break
+        params = {
+            "q": query,
+            "hl": "en",
+            "num": str(per_page),
+            "start": str(page_index * per_page),
+        }
+        if from_year:
+            params["as_ylo"] = str(from_year)
+        url = "https://scholar.google.com/scholar?" + urllib.parse.urlencode(params)
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=8) as response:
+            page = response.read().decode("utf-8", "replace")
 
-        link_match = re.search(r'<h3 class="gs_rt".*?<a[^>]+href="([^"]+)"', block, flags=re.S)
-        result_url = html.unescape(link_match.group(1)) if link_match else ""
-        pdf_url = ""
-        pdf_match = re.search(r'href="([^"]+\.pdf[^"]*)"', block, flags=re.I)
-        if pdf_match:
-            pdf_url = html.unescape(pdf_match.group(1))
-        elif result_url.lower().endswith(".pdf"):
-            pdf_url = result_url
+        lower = page.lower()
+        if "sorry/index" in lower or "unusual traffic" in lower or "captcha" in lower:
+            raise RuntimeError("Google Scholar blocked the lightweight request")
 
-        meta = clean_text(re.sub(r"<.*?>", " ", html.unescape(" ".join(re.findall(r'<div class="gs_a">(.*?)</div>', block, flags=re.S)))))
-        snippet = clean_text(re.sub(r"<.*?>", " ", html.unescape(" ".join(re.findall(r'<div class="gs_rs">(.*?)</div>', block, flags=re.S)))))
-        cite_match = re.search(r"Cited by\s+(\d+)", html.unescape(block))
-        year = year_from_date(meta)
+        blocks = re.findall(r'<div class="gs_ri">(.*?)</div>\s*</div>', page, flags=re.S)
+        if not blocks:
+            blocks = re.findall(r'<h3 class="gs_rt".*?</h3>.*?(?=<h3 class="gs_rt"|</body>)', page, flags=re.S)
+        if not blocks:
+            break
 
-        records.append(
-            Record(
-                kind="paper",
-                source="Google Scholar",
-                title=title,
-                year=year,
-                authors=meta,
-                venue="Google Scholar",
-                url=result_url,
-                pdf_url=pdf_url,
-                abstract=snippet,
-                citations=int(cite_match.group(1)) if cite_match else 0,
-                is_open_access=bool(pdf_url),
-                notes="google scholar lightweight scrape; no captcha bypass",
-                raw={"search_url": url},
+        before = len(records)
+        for block in blocks:
+            if len(records) >= limit:
+                break
+            title_match = re.search(r'<h3 class="gs_rt".*?>(.*?)</h3>', block, flags=re.S)
+            if not title_match:
+                continue
+            title_html = title_match.group(1)
+            title = clean_text(re.sub(r"<.*?>", " ", html.unescape(title_html)))
+            title = re.sub(r"^\[[^\]]+\]\s*", "", title)
+            norm = normalize_title(title)
+            if not title or norm in seen_titles:
+                continue
+            seen_titles.add(norm)
+
+            link_match = re.search(r'<h3 class="gs_rt".*?<a[^>]+href="([^"]+)"', block, flags=re.S)
+            result_url = html.unescape(link_match.group(1)) if link_match else ""
+            pdf_url = ""
+            pdf_match = re.search(r'href="([^"]+\.pdf[^"]*)"', block, flags=re.I)
+            if pdf_match:
+                pdf_url = html.unescape(pdf_match.group(1))
+            elif result_url.lower().endswith(".pdf"):
+                pdf_url = result_url
+
+            meta = clean_text(re.sub(r"<.*?>", " ", html.unescape(" ".join(re.findall(r'<div class="gs_a">(.*?)</div>', block, flags=re.S)))))
+            snippet = clean_text(re.sub(r"<.*?>", " ", html.unescape(" ".join(re.findall(r'<div class="gs_rs">(.*?)</div>', block, flags=re.S)))))
+            cite_match = re.search(r"Cited by\s+(\d+)", html.unescape(block))
+            year = year_from_date(meta)
+
+            records.append(
+                Record(
+                    kind="paper",
+                    source="Google Scholar",
+                    title=title,
+                    year=year,
+                    authors=meta,
+                    venue="Google Scholar",
+                    url=result_url,
+                    pdf_url=pdf_url,
+                    abstract=snippet,
+                    citations=int(cite_match.group(1)) if cite_match else 0,
+                    is_open_access=bool(pdf_url),
+                    notes="google scholar lightweight scrape; no captcha bypass",
+                    raw={"search_url": url},
+                )
             )
-        )
+        if len(records) == before:
+            break
+        time.sleep(0.8)
     return records
 
 
@@ -740,23 +996,74 @@ def search_europe_pmc(query: str, limit: int, from_year: int | None) -> list[Rec
     return records
 
 
-def search_arxiv(query: str, limit: int, from_year: int | None) -> list[Record]:
+def fetch_arxiv_payload(search_query: str, limit: int) -> bytes:
+    last_error: Exception | None = None
+    per_attempt_limit = max(1, min(limit, 100))
+    for attempt in range(1, ARXIV_RETRIES + 1):
+        current_limit = max(10, min(per_attempt_limit, 100))
+        params = {
+            "search_query": search_query,
+            "start": "0",
+            "max_results": str(current_limit),
+            "sortBy": "submittedDate",
+            "sortOrder": "descending",
+        }
+        url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
+        try:
+            return http_request(url, timeout=ARXIV_TIMEOUT)
+        except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+            last_error = exc
+            print(
+                f"[retry] arXiv attempt {attempt}/{ARXIV_RETRIES} timed out or failed; "
+                f"retrying with max_results={max(10, current_limit // 2)}",
+                flush=True,
+            )
+            per_attempt_limit = max(10, current_limit // 2)
+            time.sleep(ARXIV_BACKOFF * attempt)
+    if last_error:
+        raise last_error
+    raise RuntimeError("arXiv request failed without an error")
+
+
+def build_arxiv_search_queries(query: str) -> list[str]:
     terms = _extract_query_terms(query)
     unigrams = [t for t in terms if " " not in t][:4]
+    queries: list[str] = []
     if unigrams:
-        search_query = " AND ".join(f'all:"{term}"' for term in unigrams)
-    else:
-        fallback = (query or "").strip()
-        search_query = f'all:"{fallback}"' if fallback else "all:paper"
-    params = {
-        "search_query": search_query,
-        "start": "0",
-        "max_results": str(min(limit, 100)),
-        "sortBy": "submittedDate",
-        "sortOrder": "descending",
-    }
-    url = "https://export.arxiv.org/api/query?" + urllib.parse.urlencode(params)
-    payload = http_request(url, timeout=30)
+        queries.append(" AND ".join(f'all:"{term}"' for term in unigrams))
+    bigrams = [t for t in terms if " " in t][:3]
+    if bigrams:
+        queries.append(" OR ".join(f'all:"{term}"' for term in bigrams))
+    fallback_terms = [t for t in terms if " " not in t][:2]
+    if fallback_terms:
+        queries.append(" AND ".join(f'all:"{term}"' for term in fallback_terms))
+    fallback = clean_text(query)
+    if fallback:
+        queries.append(f'all:"{fallback}"')
+    queries.append("cat:cs.CV OR cat:eess.IV OR cat:cs.LG OR cat:stat.ML")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in queries:
+        if item and item not in seen:
+            seen.add(item)
+            deduped.append(item)
+    return deduped
+
+
+def search_arxiv(query: str, limit: int, from_year: int | None) -> list[Record]:
+    payload = b""
+    search_query = ""
+    errors: list[str] = []
+    for candidate_query in build_arxiv_search_queries(query):
+        search_query = candidate_query
+        try:
+            payload = fetch_arxiv_payload(candidate_query, limit)
+            break
+        except Exception as exc:
+            errors.append(f"{candidate_query}: {type(exc).__name__}: {exc}")
+            print(f"[retry] arXiv query fallback after failure: {type(exc).__name__}: {exc}", flush=True)
+    if not payload:
+        raise RuntimeError("arXiv failed after query fallbacks: " + " | ".join(errors[-3:]))
     root = ET.fromstring(payload)
     ns = {
         "atom": "http://www.w3.org/2005/Atom",
@@ -1020,21 +1327,79 @@ def augment_open_access(records: list[Record], email: str, limit: int = 400) -> 
             record.is_open_access = True
 
 
-def has_download_hook(record: Record) -> bool:
-    """Whether this record has any plausible path to a PDF download.
+_KNOWN_OA_DOI_PREFIXES = (
+    "10.48550/arxiv.",   # arXiv
+    "10.1101/",          # bioRxiv / medRxiv
+    "10.21203/",         # Research Square
+    "10.3389/",          # Frontiers
+    "10.1186/",          # BMC / SpringerOpen
+    "10.1371/",          # PLOS
+    "10.7717/",          # PeerJ
+    "10.3390/",          # MDPI
+    "10.1155/",          # Hindawi
+    "10.7554/",          # eLife
+    "10.1038/s41467",    # Nature Communications (fully OA)
+    "10.1038/s41598",    # Scientific Reports (fully OA)
+    "10.1038/sdata",     # Scientific Data (fully OA)
+    "10.1038/ncomms",    # legacy Nature Communications
+    "10.1038/srep",      # legacy Scientific Reports
+    "10.1002/open",      # Wiley OnlineOpen
+    "10.1088/2632-2153", # IOP Machine Learning: Science and Technology
+    "10.7150/",          # Ivyspring / Theranostics 等
+    "10.2196/",          # JMIR
+    "10.3346/",          # Journal of Korean Medical Science
+    "10.4103/",          # Medknow OA
+)
 
-    Used to filter out records that would inevitably fail to download so we do not waste
-    time or make the user click through them.
+
+def has_download_hook(record: Record) -> bool:
+    """Whether the record has a **strong** open-access signal.
+
+    Deliberately strict — anything short of "very likely to download successfully"
+    is filtered out so the user is not asked to click through paywalls.
+    Accepted signals:
+      • Europe PMC / PMC-hosted full text (pmcid)
+      • arXiv (arxiv_id in raw, or DOI 前缀 10.48550/arxiv.)
+      • Patents with patent_number (Google Patents PDF)
+      • DOI whose prefix belongs to a known fully-OA publisher/journal
+      • An OA flag confirmed by any source (OpenAlex / Semantic Scholar / Europe PMC / Unpaywall)
+    Rejected on purpose:
+      • DOI-only records without OA info (typically paywalled)
+      • pdf_url without an OA flag (often broken publisher links)
+      • Google Scholar results (usually landing pages, not PDFs)
     """
-    if record.pdf_url or record.doi or record.pmcid:
-        return True
-    if record.kind == "patent" and record.patent_number:
-        return True
-    if "google scholar" in record.source.lower() and record.url:
+    if record.pmcid:
         return True
     if isinstance(record.raw, dict) and record.raw.get("arxiv_id"):
         return True
+    if record.kind == "patent" and record.patent_number:
+        return True
+    doi = (record.doi or "").lower()
+    if doi.startswith(_KNOWN_OA_DOI_PREFIXES):
+        return True
+    if record.is_open_access:
+        return True
     return False
+
+
+def pdf_target_path(record: Record, out_dir: Path) -> Path:
+    filename_bits = []
+    if record.year:
+        filename_bits.append(str(record.year))
+    if record.kind == "patent" and record.patent_number:
+        filename_bits.append(record.patent_number)
+    filename_bits.append(record.title)
+    return out_dir / f"{safe_name('_'.join(filename_bits))}.pdf"
+
+
+def already_downloaded(record: Record, out_dir: Path) -> Path | None:
+    target = pdf_target_path(record, out_dir)
+    try:
+        if target.exists() and target.stat().st_size > 1024:
+            return target
+    except OSError:
+        return None
+    return None
 
 
 def try_download_pdf(record: Record, out_dir: Path, timeout: int = 45) -> None:
@@ -1043,13 +1408,7 @@ def try_download_pdf(record: Record, out_dir: Path, timeout: int = 45) -> None:
         record.download_status = "skipped: no open pdf url"
         return
 
-    filename_bits = []
-    if record.year:
-        filename_bits.append(str(record.year))
-    if record.kind == "patent" and record.patent_number:
-        filename_bits.append(record.patent_number)
-    filename_bits.append(record.title)
-    target = out_dir / f"{safe_name('_'.join(filename_bits))}.pdf"
+    target = pdf_target_path(record, out_dir)
     if target.exists() and target.stat().st_size > 1024:
         record.downloaded_file = str(target)
         record.download_status = "exists"
@@ -1084,10 +1443,90 @@ def try_download_pdf(record: Record, out_dir: Path, timeout: int = 45) -> None:
     record.download_status = "skipped: " + " | ".join(tried[-3:])
 
 
+def is_download_confirmed(record: Record) -> bool:
+    if not record.downloaded_file:
+        return False
+    try:
+        return Path(record.downloaded_file).exists() and Path(record.downloaded_file).stat().st_size > 1024
+    except OSError:
+        return False
+
+
+def verify_downloadable_records(
+    ranked: list[Record],
+    args: argparse.Namespace,
+    pdf_dir: Path,
+) -> tuple[list[Record], list[Record]]:
+    target = max(0, args.top)
+    selected = ranked[:target] if target else ranked
+    candidates = [record for record in selected if has_download_hook(record)]
+    verified: list[Record] = []
+    failed: list[Record] = []
+    print(
+        f"[select] scored top {len(selected)} records; {len(candidates)} have a strong download hook",
+        flush=True,
+    )
+
+    for record in selected:
+        if not has_download_hook(record):
+            record.download_status = record.download_status or "skipped: no strong open pdf signal in top set"
+            failed.append(record)
+            continue
+        if args.no_download:
+            record.download_status = record.download_status or "not verified: --no-download"
+            failed.append(record)
+            continue
+        existing = already_downloaded(record, pdf_dir)
+        if existing:
+            record.download_status = f"skipped: already downloaded at {existing}"
+            failed.append(record)
+            candidate_index = len(verified) + sum(1 for item in failed if has_download_hook(item))
+            print(
+                f"[skip] already downloaded; candidate {candidate_index}/{len(candidates)}: "
+                f"{record.title[:90]}",
+                flush=True,
+            )
+            continue
+        if not record.pdf_url and "google scholar" in record.source.lower() and record.url:
+            record.pdf_url = record.url
+        try_download_pdf(record, pdf_dir, timeout=args.download_timeout)
+        candidate_index = len(verified) + sum(1 for item in failed if has_download_hook(item)) + 1
+        print(
+            f"[verify] downloaded {len(verified)}/{len(candidates)}; "
+            f"candidate {candidate_index}/{len(candidates)}: "
+            f"{record.download_status}: {record.title[:90]}",
+            flush=True,
+        )
+        if is_download_confirmed(record):
+            verified.append(record)
+        else:
+            failed.append(record)
+        time.sleep(max(0.15, args.polite_sleep * 0.5))
+
+    for record in ranked[len(selected):]:
+        record.download_status = record.download_status or "skipped: below scored top set"
+        failed.append(record)
+
+    return verified, failed
+
+
 def build_pdf_candidates(record: Record) -> list[str]:
     urls: list[str] = []
     if record.pdf_url:
         urls.append(record.pdf_url)
+        low = record.pdf_url.lower()
+        # SpringerOpen / BMC 的 /counter/pdf/DOI 或 /track/pdf/DOI 有时缺 .pdf 后缀就返回
+        # HTML 计数器页；补齐后缀 + 换另一种前缀通常能直接拿到 PDF。
+        if "/counter/pdf/" in low and not low.endswith(".pdf"):
+            urls.append(record.pdf_url + ".pdf")
+        if "/track/pdf/" in low and not low.endswith(".pdf"):
+            urls.append(record.pdf_url + ".pdf")
+        if "/counter/pdf/" in low:
+            urls.append(record.pdf_url.replace("/counter/pdf/", "/track/pdf/"))
+            if not low.endswith(".pdf"):
+                urls.append(record.pdf_url.replace("/counter/pdf/", "/track/pdf/") + ".pdf")
+        if "/track/pdf/" in low:
+            urls.append(record.pdf_url.replace("/track/pdf/", "/counter/pdf/"))
 
     pmcid = (record.pmcid or "").strip().upper()
     if pmcid:
@@ -1118,7 +1557,33 @@ def build_pdf_candidates(record: Record) -> list[str]:
         if doi.startswith("10.3389/"):
             urls.append(f"https://www.frontiersin.org/articles/{doi_raw}/pdf")
         if doi.startswith("10.1186/"):
-            urls.append(f"https://doi.org/{doi_raw}")
+            # SpringerLink 直供 PDF 通常没有 subdomain cookie 校验，比子刊 counter/pdf 更稳。
+            urls.append(f"https://link.springer.com/content/pdf/{doi_raw}.pdf")
+        if doi.startswith("10.3390/"):
+            # MDPI: article page 有 citation_pdf_url meta，让 extract 抓；直连也试一下。
+            urls.append(f"https://www.mdpi.com/{doi_raw.split('/', 1)[1]}/pdf")
+        if doi.startswith("10.1371/"):
+            plos_map = {
+                "pone": "plosone",
+                "pcbi": "ploscompbiol",
+                "pgen": "plosgenetics",
+                "pmed": "plosmedicine",
+                "pbio": "plosbiology",
+                "ppat": "plospathogens",
+                "pntd": "plosntds",
+                "pdig": "digitalhealth",
+            }
+            m = re.match(r"10\.1371/journal\.([a-z]+)\.", doi)
+            code = m.group(1) if m else "pone"
+            journal = plos_map.get(code, "plosone")
+            urls.append(
+                f"https://journals.plos.org/{journal}/article/file?"
+                f"id={doi_raw}&type=printable"
+            )
+        if doi.startswith("10.7554/"):
+            urls.append(f"https://elifesciences.org/download/{doi_raw}")
+        if doi.startswith("10.7717/"):
+            urls.append(f"https://peerj.com/articles/{doi_raw.split('.', 2)[-1]}.pdf")
     if arxiv_id:
         urls.append(f"https://arxiv.org/pdf/{arxiv_id}.pdf")
         urls.append(f"https://arxiv.org/pdf/{arxiv_id}")
@@ -1220,14 +1685,17 @@ def extract_pdf_links(page: str, base_url: str) -> list[str]:
     if meta_refresh:
         links.append(urllib.parse.urljoin(base_url, html.unescape(meta_refresh.group(1))))
 
-    citation_pdf = re.search(
+    # citation_pdf_url meta tag; attributes may appear in either order.
+    for pattern in (
         r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)["\']',
-        page,
-        flags=re.I,
-    )
-    if citation_pdf:
-        links.append(urllib.parse.urljoin(base_url, html.unescape(citation_pdf.group(1))))
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']citation_pdf_url["\']',
+    ):
+        m = re.search(pattern, page, flags=re.I)
+        if m:
+            links.append(urllib.parse.urljoin(base_url, html.unescape(m.group(1))))
+            break
 
+    # 抓所有 href/src/data-url/data-href 里含 pdf 提示词的链接
     for match in re.finditer(r'(?:href|src|data-url|data-href)=["\']([^"\']+)["\']', page, flags=re.I):
         href = html.unescape(match.group(1))
         lower = href.lower()
@@ -1236,6 +1704,25 @@ def extract_pdf_links(page: str, base_url: str) -> list[str]:
         if lower.startswith("mailto:") or lower.startswith("javascript:"):
             continue
         links.append(urllib.parse.urljoin(base_url, href))
+
+    # BMC / SpringerLink / Wiley 等站点的 "Download PDF" 按钮，链接本身可能不含 pdf 关键字
+    # (e.g. /content/pdf/DOI, /articles/DOI/download)。用 <a>...文本... 的可见文字兜底。
+    anchor_pattern = re.compile(
+        r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        flags=re.I | re.S,
+    )
+    for match in anchor_pattern.finditer(page):
+        href = html.unescape(match.group(1))
+        lower = href.lower()
+        if lower.startswith("mailto:") or lower.startswith("javascript:"):
+            continue
+        text = re.sub(r"<[^>]+>", " ", html.unescape(match.group(2))).lower()
+        if ("download pdf" in text or "download the pdf" in text
+                or "full text pdf" in text or "下载 pdf" in text
+                or "下载全文" in text or "download full text" in text
+                or (("download" in text or "pdf" in text) and "epub" not in text and len(text) < 60)):
+            links.append(urllib.parse.urljoin(base_url, href))
+
     for match in re.finditer(r'https?://[^\s"\'<>]+\.pdf(?:\?[^\s"\'<>]+)?', page, flags=re.I):
         links.append(html.unescape(match.group(0)))
 
@@ -1302,14 +1789,20 @@ def write_csv(path: Path, records: list[Record]) -> None:
             writer.writerow({field: row.get(field, "") for field in fields})
 
 
-def write_markdown(path: Path, records: list[Record], query: str) -> None:
+def write_markdown(path: Path, records: list[Record], query: str, original_query: str = "") -> None:
     lines = [
         f"# Ranked Research Results",
         "",
         f"Query: `{query}`",
-        f"Generated: {datetime.now().isoformat(timespec='seconds')}",
-        "",
     ]
+    if original_query and original_query != query:
+        lines.append(f"Original prompt: `{original_query}`")
+    lines.extend(
+        [
+            f"Generated: {datetime.now().isoformat(timespec='seconds')}",
+            "",
+        ]
+    )
     for index, record in enumerate(records, 1):
         title = record.title.replace("[", "(").replace("]", ")")
         link = record.url or record.pdf_url
@@ -1352,10 +1845,17 @@ def write_raw_json(path: Path, records: list[Record]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def write_search_links(path: Path, query: str, patent_query: str) -> None:
+def write_search_links(
+    path: Path,
+    query: str,
+    patent_query: str,
+    europe_pmc_query: str = "",
+    original_query: str = "",
+) -> None:
+    europe_pmc_query = europe_pmc_query or query
     scholar_url = "https://scholar.google.com/scholar?" + urllib.parse.urlencode({"q": query})
     pubmed_url = "https://pubmed.ncbi.nlm.nih.gov/?" + urllib.parse.urlencode({"term": query})
-    epmc_url = "https://europepmc.org/search?" + urllib.parse.urlencode({"query": query})
+    epmc_url = "https://europepmc.org/search?" + urllib.parse.urlencode({"query": europe_pmc_query})
     semantic_url = "https://www.semanticscholar.org/search?" + urllib.parse.urlencode({"q": query})
     medrxiv_url = "https://www.medrxiv.org/search/" + urllib.parse.quote(query)
     biorxiv_url = "https://www.biorxiv.org/search/" + urllib.parse.quote(query)
@@ -1400,6 +1900,18 @@ def write_search_links(path: Path, query: str, patent_query: str) -> None:
     lines = [
         "# Manual Search Links",
         "",
+    ]
+    if original_query and original_query != query:
+        lines.append(f"- Original prompt: `{original_query}`")
+    lines.extend(
+        [
+            f"- Optimized paper query: `{query}`",
+            f"- Optimized Europe PMC query: `{europe_pmc_query}`",
+            f"- Optimized patent query: `{patent_query}`",
+            "",
+        ]
+    )
+    lines.extend([
         "Google Scholar is queried only with one lightweight best-effort request.",
         "If it blocks automation, use the manual link below; the script will not bypass captcha.",
         "",
@@ -1413,6 +1925,8 @@ def write_search_links(path: Path, query: str, patent_query: str) -> None:
         f"- medRxiv: {medrxiv_url}",
         f"- bioRxiv: {biorxiv_url}",
         "",
+    ])
+    lines.extend([
         "## Premier journal supplements",
         "",
         f"- NEJM: {nejm_url}",
@@ -1453,7 +1967,7 @@ def write_search_links(path: Path, query: str, patent_query: str) -> None:
         f"- Connected Papers: {connected_papers_url}",
         f"- Elicit: {elicit_url}",
         "",
-    ]
+    ])
     path = writable_output_path(path)
     path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -1566,7 +2080,9 @@ def collect_records(args: argparse.Namespace) -> list[Record]:
         for record in records:
             record.score = score_record(record, args.query)
         records.sort(key=lambda item: item.score, reverse=True)
-        unpaywall_budget = max(args.top * 4, 200)
+        # Unpaywall 用来给 DOI-only 记录补上 pdf_url / is_open_access —— 直接影响后续 OA 过滤
+        # 通过率，所以预算给足；接口本身按 email 免费。
+        unpaywall_budget = max(args.top * 8, 400)
         augment_open_access(records, args.unpaywall_email, limit=unpaywall_budget)
     for record in records:
         record.score = score_record(record, args.query)
@@ -1589,12 +2105,17 @@ def parse_args() -> argparse.Namespace:
         help="Europe PMC search query; defaults to a medical Boolean query",
     )
     parser.add_argument(
+        "--no-query-optimization",
+        action="store_true",
+        help="use --query verbatim instead of optimizing prompt keywords into source-specific search queries",
+    )
+    parser.add_argument(
         "--out",
         default="research/thyroid_cancer_detection",
         help="output directory",
     )
-    parser.add_argument("--max-results", type=int, default=10, help="per-source paper limit")
-    parser.add_argument("--max-patents", type=int, default=10, help="patent limit")
+    parser.add_argument("--max-results", type=int, default=200, help="per-source paper limit")
+    parser.add_argument("--max-patents", type=int, default=20, help="patent limit")
     parser.add_argument("--top", type=int, default=127, help="records to keep in reports (hard cap)")
     parser.add_argument(
         "--google-patents-results",
@@ -1605,8 +2126,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--google-scholar-results",
         type=int,
-        default=8,
-        help="maximum Google Scholar records to parse from one lightweight request",
+        default=50,
+        help="maximum Google Scholar records to parse across lightweight paginated requests",
     )
     parser.add_argument(
         "--from-year",
@@ -1670,7 +2191,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-download",
         action="store_true",
-        help="only rank metadata; do not download PDFs",
+        help="do not verify or download PDFs; final ranked report will be empty because only confirmed PDFs are presented",
     )
     parser.add_argument(
         "--polite-sleep",
@@ -1687,57 +2208,36 @@ def parse_args() -> argparse.Namespace:
 
 
 def main_pipeline(args: argparse.Namespace) -> Path:
+    if not hasattr(args, "query_plan"):
+        apply_query_optimization(args)
     out_dir = Path(args.out)
     pdf_dir = out_dir / "pdfs"
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf_dir.mkdir(parents=True, exist_ok=True)
 
     ranked = collect_records(args)
-    downloadable = [rec for rec in ranked if has_download_hook(rec)]
-    records = downloadable[: args.top]
-    skipped_no_hook = len(ranked) - len(downloadable)
+    selected = ranked[: max(0, args.top)] if args.top else ranked
+    downloadable = [rec for rec in selected if has_download_hook(rec)]
+    records, failed_downloads = verify_downloadable_records(ranked, args, pdf_dir)
+    skipped_no_hook = len(selected) - len(downloadable)
     print(
         f"[filter] ranked {len(ranked)} → downloadable {len(downloadable)} "
         f"→ top {len(records)} (skipped {skipped_no_hook} without any PDF/DOI/PMCID/arXiv-id)",
         flush=True,
     )
 
-    if not args.no_download:
-        candidates = sorted(
-            [record for record in records if record.kind != "patent" and has_download_hook(record)],
-            key=download_priority,
-        )
-        patent_candidates = sorted(
-            [record for record in records if record.kind == "patent" and record.pdf_url],
-            key=download_priority,
-        )
-        paper_limit = args.download_limit if args.download_limit and args.download_limit > 0 else len(candidates)
-        patent_limit = args.patent_download_limit if args.patent_download_limit and args.patent_download_limit > 0 else len(patent_candidates)
-        download_records = unique_records(
-            candidates[:paper_limit] + patent_candidates[:patent_limit]
-        )
-        selected = set(id(record) for record in download_records)
-        for record in download_records:
-            if not record.pdf_url and "google scholar" in record.source.lower():
-                record.pdf_url = record.url
-            try_download_pdf(record, pdf_dir, timeout=args.download_timeout)
-            print(f"[pdf] {record.download_status}: {record.title[:90]}", flush=True)
-            time.sleep(max(0.15, args.polite_sleep * 0.5))
-        for record in records:
-            if id(record) in selected:
-                continue
-            if not record.download_status:
-                if record.pdf_url or record.doi or record.pmcid:
-                    record.download_status = "not attempted: lower download priority"
-                else:
-                    record.download_status = "skipped: no open pdf url"
-
     write_csv(out_dir / "metadata.csv", records)
-    write_markdown(out_dir / "ranked_results.md", records, args.query)
+    write_markdown(out_dir / "ranked_results.md", records, args.query, getattr(args, "original_query", ""))
     write_raw_json(out_dir / "raw_results.json", records)
-    write_search_links(out_dir / "search_links.md", args.query, args.patent_query)
-    skipped = [record for record in records if not record.downloaded_file]
-    write_csv(out_dir / "skipped_downloads.csv", skipped)
+    write_processed_queries(out_dir / "processed_search_queries.md", args)
+    write_search_links(
+        out_dir / "search_links.md",
+        args.query,
+        args.patent_query,
+        args.europe_pmc_query,
+        getattr(args, "original_query", ""),
+    )
+    write_csv(out_dir / "skipped_downloads.csv", failed_downloads)
 
     downloaded = sum(1 for record in records if record.downloaded_file)
     print("", flush=True)
@@ -1761,17 +2261,17 @@ def build_gui_args(
     include_epmc: bool = True,
     unpaywall_email: str = "research@example.com",
 ) -> argparse.Namespace:
-    return argparse.Namespace(
+    args = argparse.Namespace(
         query=query,
-        patent_query=query,
-        europe_pmc_query=query,
+        patent_query="",
+        europe_pmc_query="",
         out=out_dir or "research/downloads",
-        # 多拉一些原始记录，方便过滤掉无下载入口的后仍能凑够 top N
-        max_results=max(30, top * 2),
+        # 严格 OA 过滤后仍需凑够 top N，所以每个源多拉一些原始记录（会被各 API 上限截断）
+        max_results=max(200, top * 3),
         max_patents=max(15, top // 2 or 15),
         top=top,
         google_patents_results=8,
-        google_scholar_results=10,
+        google_scholar_results=max(50, top * 2),
         from_year=from_year,
         download_limit=0,
         patent_download_limit=15,
@@ -1785,7 +2285,10 @@ def build_gui_args(
         unpaywall_email=unpaywall_email,
         no_download=False,
         polite_sleep=0.4,
+        no_query_optimization=False,
     )
+    apply_query_optimization(args, verbose=False)
+    return args
 
 
 def open_path_in_explorer(path: str) -> None:
@@ -1938,9 +2441,10 @@ def run_gui() -> None:
     ttk.Separator(nav, orient="vertical").pack(side=tk.LEFT, fill=tk.Y, padx=8)
     download_btn = ttk.Button(nav, text="⬇ 下载此篇 PDF")
     download_btn.pack(side=tk.LEFT)
+    download_btn.configure(text="删除此篇 PDF")
     open_url_btn = ttk.Button(nav, text="🌐 打开原文页")
     open_url_btn.pack(side=tk.LEFT, padx=(6, 0))
-    ttk.Label(nav, text="快捷键: ← / → 翻页，Ctrl+D 下载", foreground="#888").pack(side=tk.RIGHT)
+    ttk.Label(nav, text="快捷键: ← / → 翻页，Ctrl+D 删除当前 PDF", foreground="#888").pack(side=tk.RIGHT)
 
     title_var = tk.StringVar(value="（尚未检索）")
     title_lbl = ttk.Label(
@@ -2154,7 +2658,7 @@ def run_gui() -> None:
         prev_btn.configure(state="normal" if idx > 0 else "disabled")
         next_btn.configure(state="normal" if idx < len(recs) - 1 else "disabled")
         download_btn.configure(
-            state="disabled" if (state["downloading"] or r.downloaded_file) else "normal"
+            state="normal" if (not state["downloading"] and r.downloaded_file) else "disabled"
         )
         open_url_btn.configure(state="normal" if (r.url or r.pdf_url) else "disabled")
 
@@ -2223,14 +2727,63 @@ def run_gui() -> None:
 
         threading.Thread(target=bg, daemon=True).start()
 
+    def delete_current(*_ignored: Any) -> None:
+        if not state["records"] or state["downloading"]:
+            return
+        idx = state["index"]
+        r = state["records"][idx]
+        if not r.downloaded_file:
+            messagebox.showwarning("提示", "当前论文没有已下载的 PDF")
+            return
+
+        path = Path(r.downloaded_file)
+        pdf_dir: Path | None = state["pdf_dir"]
+        try:
+            resolved = path.resolve()
+            if pdf_dir:
+                pdf_root = pdf_dir.resolve()
+                if pdf_root not in resolved.parents and resolved != pdf_root:
+                    messagebox.showerror("删除已取消", f"PDF 不在输出目录内，未删除：\n{path}")
+                    return
+            if path.exists():
+                path.unlink()
+        except Exception as exc:
+            messagebox.showerror("删除失败", str(exc))
+            return
+
+        r.download_status = "deleted by user"
+        r.downloaded_file = ""
+        removed = state["records"].pop(idx)
+        state["all_records"] = [
+            item for item in state["all_records"]
+            if item is not removed and item.downloaded_file
+        ]
+        if state["index"] >= len(state["records"]):
+            state["index"] = max(0, len(state["records"]) - 1)
+        try:
+            if state["out_dir"]:
+                current = state["records"]
+                write_csv(state["out_dir"] / "metadata.csv", current)
+                write_markdown(
+                    state["out_dir"] / "ranked_results.md",
+                    current,
+                    state["query"],
+                    getattr(state["args"], "original_query", "") if state["args"] else "",
+                )
+                write_raw_json(state["out_dir"] / "raw_results.json", current)
+        except Exception as exc:
+            log_queue.put(f"[warn] 更新元数据失败: {exc}")
+        log_queue.put(f"[delete] removed PDF and record: {removed.title[:90]}")
+        render_current()
+
     prev_btn.configure(command=go_prev)
     next_btn.configure(command=go_next)
-    download_btn.configure(command=download_current)
+    download_btn.configure(command=delete_current)
     open_url_btn.configure(command=open_url_in_browser)
 
     root.bind("<Left>", go_prev)
     root.bind("<Right>", go_next)
-    root.bind("<Control-d>", download_current)
+    root.bind("<Control-d>", delete_current)
 
     def worker(args: argparse.Namespace) -> None:
         old_stdout = sys.stdout
@@ -2244,13 +2797,25 @@ def run_gui() -> None:
             pdf_dir.mkdir(parents=True, exist_ok=True)
             ranked = collect_records(args)
             # 只保留有下载入口的，再切 top N —— 保证选出的 N 篇都能尝试下载
-            downloadable = [rec for rec in ranked if has_download_hook(rec)]
-            records = downloadable[: args.top]
+            selected = ranked[: max(0, args.top)] if args.top else ranked
+            downloadable = [rec for rec in selected if has_download_hook(rec)]
+            records, failed_downloads = verify_downloadable_records(ranked, args, pdf_dir)
             write_csv(out_dir / "metadata.csv", records)
-            write_markdown(out_dir / "ranked_results.md", records, args.query)
+            write_markdown(out_dir / "ranked_results.md", records, args.query, getattr(args, "original_query", ""))
             write_raw_json(out_dir / "raw_results.json", records)
-            write_search_links(out_dir / "search_links.md", args.query, args.query)
-            skipped_no_hook = len(ranked) - len(downloadable)
+            write_processed_queries(out_dir / "processed_search_queries.md", args)
+            write_search_links(
+                out_dir / "search_links.md",
+                args.query,
+                args.patent_query,
+                args.europe_pmc_query,
+                getattr(args, "original_query", ""),
+            )
+            write_csv(
+                out_dir / "skipped_downloads.csv",
+                failed_downloads,
+            )
+            skipped_no_hook = len(selected) - len(downloadable)
             log_queue.put(
                 f"[done] 原始 {len(ranked)} 条 → 有下载入口 {len(downloadable)} 条 "
                 f"→ 取分数最高的 {len(records)} 条（跳过 {skipped_no_hook} 条无下载入口）"
@@ -2299,7 +2864,7 @@ def run_gui() -> None:
         except (TypeError, ValueError) as exc:
             messagebox.showerror("参数错误", str(exc))
             return
-        args.no_download = True  # 手动逐篇下载，检索阶段不自动下载
+        args.no_download = False
 
         start_btn.configure(state="disabled")
         status_var.set("运行中… 正在检索并排序")
@@ -2307,7 +2872,9 @@ def run_gui() -> None:
         log_txt.delete("1.0", "end")
         log_txt.configure(state="disabled")
         nb.select(log_tab)
-        log_queue.put(f"[start] query = {query[:120]}")
+        log_queue.put(f"[start] prompt = {query[:120]}")
+        for line in format_processed_queries(args):
+            log_queue.put(line)
         log_queue.put(f"[start] out    = {args.out}")
         log_queue.put(f"[start] top    = {args.top}   from_year = {args.from_year}   timeout = {args.download_timeout}s")
         threading.Thread(target=worker, args=(args,), daemon=True).start()
